@@ -18,7 +18,8 @@ import type { Logger } from './logging.js';
  *
  * The resource server declares how its paid route is called under
  * `PaymentRequired.extensions.bazaar`; the paying client echoes that object into
- * `PaymentPayload.extensions.bazaar`, which is what reaches /verify and /settle.
+ * `PaymentPayload.extensions.bazaar`, which is what reaches /verify and /settle. Only
+ * /settle evaluates it: /verify is unauthenticated and replayable, and does no discovery work.
  * This module validates the echoed declaration the way the reference facilitator
  * does (spec invariants, then `info` against its own JSON Schema) and indexes it
  * once the payment has confirmed onchain. A bad declaration never fails the payment;

@@ -99,14 +99,14 @@ pnpm migrate migrations/007_discovery_origins.sql
 The migrations are idempotent, so re-running them is harmless, and 007 deletes no existing entries. Until they are applied, `/settle` still settles payments normally (indexing failures never fail a payment, and are reported as `processing`), and without them (or without 003's `merchants.approved`) `GET /discovery/resources` returns 503.
 
 #### `EXTENSION-RESPONSES` header
-When a request carries a `bazaar` declaration, `/verify` and `/settle` add the facilitator-to-server sidechannel header defined in spec section 7.2.1: base64 JSON keyed by extension name. For `bazaar` it holds `status` (`success` once indexed, `processing` while the payment is unconfirmed or indexing is deferred, `rejected` when the declaration was dropped, its origin is not registered to the settling merchant, or the key belongs to another merchant) and `rejectedReason` on rejection. A rejected declaration never fails the payment. The header is absent when no declaration was sent.
+When a request carries a `bazaar` declaration, `/settle` adds the facilitator-to-server sidechannel header defined in spec section 7.2.1: base64 JSON keyed by extension name. For `bazaar` it holds `status` (`success` once indexed, `processing` while the payment is unconfirmed or indexing is deferred, `rejected` when the declaration was dropped, its origin is not registered to the settling merchant, or the key belongs to another merchant) and `rejectedReason` on rejection. A rejected declaration never fails the payment. The header is absent when no declaration was sent, and it is never sent on `/verify`.
 
 On `/settle` the verdict is tied to the payment. Validation starts alongside the settlement rather than before it, so the payment never waits on the validator, and the verdict is read once the payer's transfer confirms, waiting at most `DISCOVERY_SCHEMA_TIMEOUT_MS`. If it is in by then (the normal case) it is reported as is; if not, the status is `processing` and the declaration is still catalogued once its verdict lands, after the response has gone out. When the payment fails `/settle` sends no `bazaar` status, even for a malformed declaration, and while it is pending (`settlement_pending`) the status is `processing`.
 
-On `/verify` the declaration is evaluated only once the payment itself verifies. Validating a declaration means compiling and running a JSON Schema the caller supplied, and `/verify` is unauthenticated, so an unsigned payload gets no header and buys no schema work. `/verify` waits for the verdict for at most `DISCOVERY_SCHEMA_TIMEOUT_MS`, then reports `processing`. An evaluation that fails outright also reports `processing` rather than a 500. The payment result is never affected.
+`/verify` does no discovery work and sends no `bazaar` status. It is unauthenticated and does not consume the nonce, so evaluating declarations there would let one replayed payload enqueue schema work for free; `/settle`, behind merchant auth and a confirmed payment, evaluates the declaration and reports the real verdict.
 
 #### Declaration hardening
-The declaration reaching `/verify` and `/settle` is attacker-controlled on both halves: the client supplies `schema` and the `info` it is checked against. Three things bound what that can cost:
+The declaration reaching `/settle` is attacker-controlled on both halves: the client supplies `schema` and the `info` it is checked against. These bound what that can cost:
 
 - **Schema validation runs in a worker thread under a hard timeout** (`DISCOVERY_SCHEMA_TIMEOUT_MS`, default 250ms). Ajv compiles a schema `pattern` to a plain `RegExp` with no linear-time guarantee, so a declaration like `{"pattern": "^(a+)+$"}` matched against `"aaaa…b"` backtracks exponentially. On the main thread that blocks the event loop for the whole process. A validation that overruns has its worker killed and the declaration is reported `processing`, not `rejected`: a slow match can mean a hostile regex or simply a busy box, and the facilitator cannot tell which, so it makes no claim about the declaration. Nothing is indexed either way.
 - **Declarations over `DISCOVERY_MAX_DECLARATION_BYTES`** (default 16KB) are refused before any schema work.
@@ -120,7 +120,7 @@ The declaration reaching `/verify` and `/settle` is attacker-controlled on both 
 - **Only `GET` and `HEAD` HTTP resources are catalogued.** MCP declarations, and any other method, are rejected until each has a safe way to obtain the seller's own declaration.
 - **One outbound request per indexed settlement.** It goes only to registered origins, but the path is the buyer's, so a buyer can make the facilitator `GET` or `HEAD` any path on the merchant's own registered origin (status and headers stay in our logs; the body is never read). An origin whose DNS resolves to a private address would also be requested, so register only origins you are happy for the facilitator to call.
 - **One origin cannot front several merchants.** A marketplace serving many merchants behind one origin can't be represented, since the path isn't part of an origin. That is deliberate: loosening one-merchant-per-origin later is easy, tightening it is not.
-- **`/verify` and `/settle` share one schema validation queue.** `/verify` is unauthenticated and does not consume the nonce, so a replayed payload with a slow schema can fill the queue and push declarations on real settlements onto the deferred path above. Honest `/verify` calls meanwhile wait out their deadline and report `processing`; a saturated validator adds at most `DISCOVERY_SCHEMA_TIMEOUT_MS` to `/verify` and to the settle hook.
+- **A malformed declaration is only reported at settle.** `/verify` does no discovery work, so a seller learns of a malformed declaration from `/settle`'s `rejected`, after a payment, rather than before one.
 
 Details in [`../docs/BAZAAR_DISCOVERY.md`](../docs/BAZAAR_DISCOVERY.md#known-limitations).
 
@@ -349,8 +349,8 @@ MAX_SETTLEMENT_AMOUNT=1000000000
 DISCOVERY_ENABLED=false
 # Bazaar discovery hardening (only used when discovery is enabled)
 # Hard timeout for the worker that validates a declaration's JSON Schema, and the longest
-# /verify and the settle hook wait for a verdict (default: 250). The first evaluation spawns
-# the validator worker (~100ms), so a budget below that reports processing on the first call
+# the settle hook waits for a verdict (default: 250). The first evaluation spawns the
+# validator worker (~100ms), so a budget below that reports processing on the first call
 DISCOVERY_SCHEMA_TIMEOUT_MS=250
 # Largest bazaar declaration accepted, in bytes (default: 16384)
 DISCOVERY_MAX_DECLARATION_BYTES=16384

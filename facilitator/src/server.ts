@@ -329,25 +329,11 @@ app.post('/verify', async (req: Request, res: Response) => {
   const nonceLogger = logger.child({ nonce: parsed.payment.authorization.nonce });
 
   try {
+    // No discovery work here, and no bazaar status: declarations are evaluated only on
+    // /settle, behind merchant auth and a confirmed payment, which reports the real verdict.
+    // /verify is unauthenticated and does not consume the nonce, so evaluating here would
+    // let one replayed payload enqueue validator work for free.
     const { response } = await verifyPayment(parsed.payment, nonceLogger);
-
-    // Evaluating a declaration costs real CPU (JSON Schema compile and match), and this
-    // route is unauthenticated, so it happens only once the payment itself checks out.
-    // An unsigned payload therefore buys no schema work at all. Discovery is read-only
-    // here: a valid declaration is reported as processing until a settle confirms it.
-    // Resource servers wait on /verify too, so the verdict gets at most one validation
-    // budget; past that the answer is processing. The queued job still runs to completion:
-    // the deadline bounds this response, not the shared validator queue.
-    if (DISCOVERY_ENABLED && response.isValid && hasBazaarDeclaration(parsed.payment)) {
-      const bazaar = await withDeadline(startBazaarEvaluation(parsed.payment, nonceLogger), DISCOVERY_SCHEMA_TIMEOUT_MS);
-      if (!bazaar) {
-        nonceLogger.warn('Bazaar verdict not ready by the deadline on /verify');
-        setBazaarExtensionResponse(res, { status: 'processing' });
-      } else if (bazaar.declared) {
-        setBazaarExtensionResponse(res, bazaarStatusFor(bazaar));
-      }
-    }
-
     res.json(response);
   } catch (error: any) {
     logger.error('Verify endpoint error', { error: error.message });
@@ -396,8 +382,8 @@ app.post('/settle', settleLimiter, authenticateMerchant, async (req: Request, re
   try {
     const nonceLogger = logger.child({ nonce: parsed.payment.authorization.nonce, merchant: merchantAddress });
 
-    // Started, not awaited: the payment never waits on the schema validator, whose queue is
-    // shared with the unauthenticated /verify. The catch is attached as the promise is
+    // Started, not awaited: the payment never waits on the schema validator, which is
+    // shared by every settlement in flight. The catch is attached as the promise is
     // created, so a rejection cannot go unhandled before the hook gets to await it.
     const evaluation: Promise<BazaarEvaluation> | undefined =
       DISCOVERY_ENABLED && hasBazaarDeclaration(parsed.payment)
