@@ -87,69 +87,51 @@ describe('GET /supported', () => {
   });
 });
 
+/**
+ * /verify does no discovery work and sends no bazaar status, whatever the payload carries.
+ * It is unauthenticated and does not consume the nonce, so evaluating here would let one
+ * replayed payload enqueue validator work for free; /settle, behind merchant auth and a
+ * confirmed payment, evaluates the declaration and reports the real verdict. Discovery is
+ * on and a database is configured in every case below: the setup where /verify used to
+ * evaluate.
+ */
 describe('POST /verify with a bazaar declaration', () => {
-  it('returns 200 and a rejected EXTENSION-RESPONSES header for a malformed declaration, without touching the payment result', async () => {
+  beforeEach(() => {
+    database.configured = true;
+  });
+
+  it('sends no bazaar status and evaluates nothing for a valid declaration', async () => {
+    const { status, header, body } = await verify(facilitatorRequest(validBazaarDeclaration()));
+    expect(status).toBe(200);
+    expect(body).toMatchObject({ isValid: true, payer: PAYER });
+    expect(header).toBeNull();
+    expect(evaluateBazaarDeclaration).not.toHaveBeenCalled();
+  });
+
+  it('sends no early rejection for a malformed declaration either; /settle reports it', async () => {
     const { status, header, body } = await verify(facilitatorRequest({ info: { input: { type: 'grpc' } }, schema: { type: 'object' } }));
     expect(status).toBe(200);
     expect(body).toMatchObject({ isValid: true, payer: PAYER });
-    expect(header).toEqual({
-      bazaar: { status: 'rejected', rejectedReason: expect.stringContaining('input.type must be "http" or "mcp"') },
-    });
+    expect(header).toBeNull();
+    expect(evaluateBazaarDeclaration).not.toHaveBeenCalled();
   });
 
-  it('does no declaration work at all when the payment does not verify', async () => {
+  it('does no declaration work when the payment does not verify', async () => {
     verifyResult.isValid = false;
     verifyResult.invalidReason = 'invalid_exact_evm_signature';
 
     const { status, header, body } = await verify(facilitatorRequest(validBazaarDeclaration()));
     expect(status).toBe(200);
     expect(body).toMatchObject({ isValid: false, invalidReason: 'invalid_exact_evm_signature' });
-    // No header means the schema step never ran: an unsigned payload buys no CPU here
-    expect(header).toBeNull();
-  });
-
-  it('reports processing for a valid declaration (indexing waits for settle)', async () => {
-    const { status, header } = await verify(facilitatorRequest(validBazaarDeclaration()));
-    expect(status).toBe(200);
-    expect(header).toEqual({ bazaar: { status: 'processing' } });
-  });
-
-  it('sends no header when the payload carries no declaration', async () => {
-    const { status, header } = await verify(facilitatorRequest(undefined));
-    expect(status).toBe(200);
     expect(header).toBeNull();
     expect(evaluateBazaarDeclaration).not.toHaveBeenCalled();
   });
 
-  it('reports the verdict when it arrives within the deadline', async () => {
-    evaluateBazaarDeclaration.mockImplementation(
-      () => new Promise((resolve) => setTimeout(() => resolve({ declared: true, valid: false, rejectedReason: 'bad' }), 20))
-    );
-
-    const { status, header } = await verify(facilitatorRequest(validBazaarDeclaration()));
-    expect(status).toBe(200);
-    expect(header).toEqual({ bazaar: { status: 'rejected', rejectedReason: 'bad' } });
-  });
-
-  it('stops waiting at the deadline and reports processing, leaving the payment result alone', async () => {
-    evaluateBazaarDeclaration.mockReturnValue(new Promise(() => {}));
-
-    const started = Date.now();
-    const { status, header, body } = await verify(facilitatorRequest(validBazaarDeclaration()));
-    expect(status).toBe(200);
-    expect(body).toMatchObject({ isValid: true, payer: PAYER });
-    expect(header).toEqual({ bazaar: { status: 'processing' } });
-    // DISCOVERY_SCHEMA_TIMEOUT_MS defaults to 250; a queue's worth would be seconds
-    expect(Date.now() - started).toBeLessThan(1000);
-  });
-
-  it('reports processing, not a 500, when the evaluation itself fails', async () => {
-    evaluateBazaarDeclaration.mockRejectedValue(new Error('worker crashed'));
-
-    const { status, header, body } = await verify(facilitatorRequest(validBazaarDeclaration()));
-    expect(status).toBe(200);
-    expect(body).toMatchObject({ isValid: true, payer: PAYER });
-    expect(header).toEqual({ bazaar: { status: 'processing' } });
+  it('answers exactly as it would without a declaration attached', async () => {
+    const without = await verify(facilitatorRequest(undefined));
+    const withDeclaration = await verify(facilitatorRequest(validBazaarDeclaration()));
+    expect(withDeclaration).toEqual(without);
+    expect(evaluateBazaarDeclaration).not.toHaveBeenCalled();
   });
 });
 

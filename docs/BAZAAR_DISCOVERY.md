@@ -7,8 +7,8 @@ resource server that declares the extension works the same way.
 ## Enabling
 
 Discovery is off unless `DISCOVERY_ENABLED=true`. With it unset the facilitator behaves exactly as it did before
-the extension existed: `/supported` advertises no extensions, `/verify` and `/settle` ignore
-`extensions.bazaar`, no settle hook runs, and `GET /discovery/resources` is a 404.
+the extension existed: `/supported` advertises no extensions, `/settle` ignores `extensions.bazaar` (`/verify`
+never looks at it, enabled or not), no settle hook runs, and `GET /discovery/resources` is a 404.
 
 To turn it on:
 
@@ -43,13 +43,12 @@ flowchart LR
 
   subgraph Fac["x402-facilitator  :3002  (DISCOVERY_ENABLED=true)"]
     F0["/supported<br/>extensions: [bazaar]"]
-    F1["/verify"]
+    F1["/verify<br/>(no discovery work)"]
     F2["/settle  (X-API-Key)"]
     F3["bazaar.ts<br/>evaluate · index · header"]
     F4["settle.ts<br/>onIncomingConfirmed hook"]
     F5["discoveryStore.ts"]
     F6["/discovery/resources"]
-    F1 --> F3
     F2 --> F3
     F2 --> F4
     F4 -- "only after tx confirmed" --> F3
@@ -71,7 +70,6 @@ flowchart LR
   A2 -- "3. retry with PAYMENT-SIGNATURE<br/>(echoes extensions.bazaar)" --> S1
   S1 -- "4. POST /verify" --> F1
   S1 -- "6. POST /settle" --> F2
-  F1 -. "EXTENSION-RESPONSES: processing | rejected" .-> S1
   F2 -. "EXTENSION-RESPONSES: success | processing | rejected" .-> S1
   F4 -- "transferWithAuthorization<br/>+ merchant forward" --> C1
   F5 --> D2
@@ -83,7 +81,7 @@ flowchart LR
   to read the catalog and `wrapFetchWithPayment` from `@x402/fetch` to pay.
 - **Seller**: an `@x402/express` resource server. Declares how its paid route is called with
   `declareDiscoveryExtension`; the declaration rides along in every 402 it returns.
-- **Facilitator**: this repository. `/verify` and `/settle` validate the declaration echoed in the payment payload
+- **Facilitator**: this repository. `/settle` validates the declaration echoed in the payment payload
   (`src/bazaar.ts`), the settle hook indexes it once the payer's transfer has confirmed (`src/settle.ts`),
   and `GET /discovery/resources` serves the catalog (`src/discoveryStore.ts`, migration
   `006_discovery_resources.sql`).
@@ -112,8 +110,8 @@ sequenceDiagram
   Agent->>Seller: GET /resource + PAYMENT-SIGNATURE
 
   Seller->>Fac: POST /verify {paymentPayload, paymentRequirements}
-  Note over Fac: evaluateBazaarDeclaration()<br/>spec checks → info vs schema → URL/accepts
-  Fac-->>Seller: 200 isValid + EXTENSION-RESPONSES {bazaar: processing}
+  Note over Fac: payment checks only;<br/>no discovery work on /verify
+  Fac-->>Seller: 200 isValid (no EXTENSION-RESPONSES)
 
   Seller->>Seller: route handler runs
   Seller-->>Agent: 200 response
@@ -138,10 +136,11 @@ sequenceDiagram
    declaration (`extensions.bazaar.info`): method, example query parameters, output example.
 2. The agent calls the route and receives a 402 whose `PAYMENT-REQUIRED` header repeats the declaration.
 3. The client SDK signs an EIP-3009 authorization and echoes the declaration into `PaymentPayload.extensions`.
-   This echo is how the declaration reaches the facilitator: the seller forwards the whole payload to `/verify`.
-4. `/verify` validates the declaration (spec invariants, `info` against its own JSON Schema, absolute resource URL,
-   well-formed `accepts`) and reports the outcome to the seller in the `EXTENSION-RESPONSES` header
-   (`processing` or `rejected` with a reason). Payment verification is unaffected by the outcome.
+   This echo is how the declaration reaches the facilitator: the seller forwards the whole payload to `/verify`
+   and `/settle`.
+4. `/verify` checks the payment only. It does no discovery work and sends no `bazaar` status: it is
+   unauthenticated and does not consume the nonce, so evaluating there would let a replayed payload enqueue
+   validator work for free, and `/settle` reports the real verdict.
 5. The seller does the work and answers the buyer.
 6. `/settle` starts validating the declaration and, without waiting for it, submits `transferWithAuthorization`.
    Once the receipt and the expected `Transfer` event are in, the settle hook takes the verdict, asks the seller for
@@ -151,8 +150,8 @@ sequenceDiagram
 
 ## Hardening the declaration path
 
-Everything in `extensions.bazaar` is written by the paying client, and `/verify` is
-unauthenticated. Three limits keep that from being a free lever on the facilitator:
+Everything in `extensions.bazaar` is written by the paying client. These limits keep that from being a lever on
+the facilitator:
 
 **The JSON Schema step runs in a worker under a hard timeout** (`src/schemaGuard.ts`).
 `validateDiscoveryExtension` compiles the declaration's own `schema` with Ajv and runs it
@@ -172,8 +171,7 @@ nothing — the row is not indexed either way and the payment is untouched. Work
 (~100ms to spawn the thread and load the SDK) is deliberately not charged against the
 validation budget, for the same reason.
 
-**Settlement never waits on discovery.** The validator queue is
-shared with unauthenticated `/verify`, so on `/settle` the evaluation starts alongside the settlement instead of
+**Settlement never waits on discovery.** On `/settle` the evaluation starts alongside the settlement instead of
 before it, and the payer's transfer is submitted without waiting for a verdict. The verdict is awaited only in the
 post-confirmation hook, which sits before the merchant forward, and only for up to `DISCOVERY_SCHEMA_TIMEOUT_MS`.
 Normally it arrived long before the transfer confirmed and is reported as is (`rejected` with its reason, or
@@ -186,19 +184,15 @@ indexed.
 
 The verdict is tied to the payment. If the payment fails, `/settle` sends no `bazaar` status at all, even for a
 malformed declaration; while it is still pending (`settlement_pending`) the status is `processing`. Reporting a
-verdict there would mean waiting on the validator for a payment that did not happen. This matches `/verify`, which
-reports nothing for a payload that does not verify.
+verdict there would mean waiting on the validator for a payment that did not happen.
 
-**`/verify` evaluates nothing until the payment verifies.** Schema work costs real CPU and
-the route takes no authentication, so an unsigned payload must not be able to spend it.
-The guard above is still what bounds the cost for a caller who can produce a valid
-payment; this only removes the free path.
-
-**`/verify` waits at most one validation budget.** Resource servers wait on `/verify` before they serve the paid
-request, so it is on the payment path too. It waits for the verdict for up to `DISCOVERY_SCHEMA_TIMEOUT_MS` and
-then answers `processing`, with the payment result untouched. An evaluation that fails outright also reports
-`processing`, where it used to surface as a 500. The deadline bounds the response, not the queue: the abandoned job
-still runs, so the queue limitation below applies unchanged.
+**Only `/settle` evaluates declarations.** `/verify` is unauthenticated and does not consume the nonce, so one validly
+signed payload can be replayed against it as often as the rate limiter allows. If `/verify` evaluated declarations,
+each replay would enqueue schema work for free, and a replay loop with a backtracking `pattern` could keep the
+validator busy enough to push real settlements' declarations onto `unavailable`. So `/verify` does no discovery work
+and sends no `bazaar` status at all: not `processing`, which would be wrong for a declaration `/settle` later rejects,
+and not an early `rejected` either. Everything that reaches the validator now comes from `/settle`, behind merchant
+auth and a payment that confirmed, and `/settle` reports the real verdict.
 
 **Resource URLs are screened** (`src/resourceUrl.ts`) against the same classes of host the
 SDK already refuses for `iconUrl` — loopback, IPv4 literals, decimal- and hex-encoded
@@ -232,7 +226,7 @@ asks the seller directly:
 1. The paid URL (`resource.url` from the payment) must be on an origin registered to the settling merchant. Nothing
    else is ever requested; an unregistered origin is `rejected` with no request made.
 2. The request uses the declaration's method, which must be `GET` or `HEAD` (any other method is refused when the
-   declaration is evaluated, on `/verify` too), carries no payment, no credentials and no cookies, does not follow
+   declaration is evaluated), carries no payment, no credentials and no cookies, does not follow
    redirects, and is bounded by `DISCOVERY_SELLER_TIMEOUT_MS` (default 2000).
 3. Only the status line and headers are read. The body is cancelled unread.
 4. The seller's 402 must carry a `PAYMENT-REQUIRED` header. A timeout, a network error, a redirect, any status other
@@ -249,8 +243,7 @@ asks the seller directly:
    the catalog comes from the echo.
 7. The write checks the registration again, inside its own transaction, against the URL actually stored.
 
-`/verify` never makes this request: it is unauthenticated, has no merchant, and its verdict on a valid declaration
-stays `processing`.
+`/verify` never makes this request: it does no discovery work at all.
 
 **What the outbound request exposes.** The facilitator makes one request per indexed settlement, only to registered
 origins. Two residual risks remain, both narrow:
@@ -288,8 +281,7 @@ Three rules hold the catalog together:
   URL, so a lookalike `resource.url` does not get around it, and a URL that does not parse fails closed. The check
   runs inside the catalog write's own transaction, holding `FOR SHARE` on the registration row, so a concurrent
   `origins move` or `remove` either waits for the write (and its cleanup then removes the row) or lands first and the
-  write sees the new holder and does nothing. A merchant with no registered origin gets nothing indexed. `/verify` is unauthenticated and so has no merchant to check
-  against: there a valid declaration is reported `processing`, and only `/settle` can reject it on these grounds.
+  write sees the new holder and does nothing. A merchant with no registered origin gets nothing indexed.
   Reads follow the same rule: `GET /discovery/resources` serves only entries on an origin registered to their owner,
   and only while that owner is enabled and approved, the same bar `/settle` sets. Disabling a merchant
   (`pnpm merchants disable`, or the dashboard) hides its entries at once; they are kept, and re-enabling brings them
@@ -320,9 +312,8 @@ Three rules hold the catalog together:
 
 ## Known limitations
 
-Two gaps are known and deliberately not yet closed. Both affect how reliably a declaration makes it into the catalog
-under load. Neither can hold up a payment for longer than `DISCOVERY_SCHEMA_TIMEOUT_MS`: that is the most a saturated
-validator adds to `/verify`, and to the settle hook after the payer's transfer has landed.
+Several limitations remain. None can hold up a payment for longer than `DISCOVERY_SCHEMA_TIMEOUT_MS`: that is the
+most a saturated validator adds to the settle hook, after the payer's transfer has landed.
 
 **A declaration no verdict is reached on is lost.** When the schema validator is saturated or a validation times
 out, the declaration is reported `processing` and the settle carries on: the payment confirms and the nonce is
@@ -333,15 +324,9 @@ response and the verdict loses that one entry the same way. Closing this means s
 (`src/recovery.ts`) to index it, which is a schema change plus a worker change. A small, honest declaration on an idle
 facilitator does not hit this path; a third-party declaration under load can.
 
-**The schema validator queue is shared across trust boundaries.** One worker and one 32-deep queue
-(`MAX_QUEUE_DEPTH` in `src/schemaGuard.ts`) serve both unauthenticated `/verify` and authenticated `/settle`.
-`/verify` does not consume the nonce, so a single validly signed payload carrying a declaration with a backtracking
-`pattern` can be replayed against `/verify` to keep the queue full. Each replay costs the facilitator up to
-`DISCOVERY_SCHEMA_TIMEOUT_MS` of worker time, and declarations on real settlements arriving meanwhile get
-`unavailable` or time out, are reported `processing`, and are then lost as described above. Honest
-`/verify` calls meanwhile wait out their deadline and report `processing`. Payments go through, each delayed by at
-most `DISCOVERY_SCHEMA_TIMEOUT_MS` per call. The rate limiter is the only thing bounding the queue today.
-The remedy (separate queues per trust level, or a per-caller budget) is an open design decision.
+**A malformed declaration is only reported at settle.** With `/verify` doing no discovery work, a seller whose
+declaration is malformed (no `schema`, an unknown `input.type`, over the byte cap) learns that from `/settle`'s
+`rejected`, after a payment, rather than from `/verify` before one.
 
 **Only GET and HEAD HTTP resources are catalogued.** An MCP declaration is rejected with `mcp declarations are not
 catalogued yet`: an MCP tool's terms come back in a tool result, not an HTTP response, so there is no seller copy to
