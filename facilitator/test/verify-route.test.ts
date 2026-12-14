@@ -24,12 +24,12 @@ vi.mock('../src/db.js', () => ({
   pool: { query: (...args: unknown[]) => poolQuery(...args) },
 }));
 vi.mock('../src/merchantStore.js', () => ({ getAllMerchants: async () => [], getMerchantByAddress: async () => null }));
-// Controllable per test: /verify only evaluates declarations once the payment verifies
+// Controllable per test: the payment result /verify returns. /verify does no discovery work either way
 const verifyResult: { isValid: boolean; invalidReason?: string; payer: string } = { isValid: true, payer: PAYER };
 vi.mock('../src/verify.js', () => ({
   verifyPayment: async () => ({ response: { ...verifyResult } }),
 }));
-// The real evaluator by default; individual tests replace it to control the verdict's timing
+// The real evaluator behind a spy, so the tests can assert /verify never calls it and sends no bazaar status
 const evaluateBazaarDeclaration = vi.fn();
 let realEvaluate: (...args: any[]) => Promise<unknown>;
 vi.mock('../src/bazaar.js', async (importOriginal) => {
